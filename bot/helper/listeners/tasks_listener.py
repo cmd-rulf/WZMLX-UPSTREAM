@@ -433,6 +433,8 @@ class MirrorLeechListener:
             if mime_type != 0:
                 msg += BotTheme('L_CORRUPTED_FILES', Corrupt=mime_type)
             msg += BotTheme('L_CC', Tag=self.tag)
+            if config_dict['LEECH_AUTO_DELETE_DURATION'] > 0 and folders > mime_type:
+                msg += BotTheme('L_AUTO_DEL', Time=get_readable_time(config_dict['LEECH_AUTO_DELETE_DURATION']))
             btn_added = False
 
             if not files:
