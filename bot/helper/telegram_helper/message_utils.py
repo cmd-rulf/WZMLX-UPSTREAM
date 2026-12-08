@@ -12,8 +12,9 @@ from pyrogram.enums import ParseMode
 from pyrogram.types import InputMediaPhoto
 from pyrogram.errors import ReplyMarkupInvalid, FloodWait, PeerIdInvalid, ChannelInvalid, RPCError, UserNotParticipant, MessageNotModified, MessageEmpty, PhotoInvalidDimensions, WebpageCurlFailed, MediaEmpty
 
-from bot import config_dict, user_data, categories_dict, bot_cache, LOGGER, bot_name, status_reply_dict, status_reply_dict_lock, Interval, bot, user, download_dict_lock
+from bot import config_dict, user_data, categories_dict, bot_cache, LOGGER, bot_name, status_reply_dict, status_reply_dict_lock, Interval, bot, user, download_dict_lock, bot_loop, DATABASE_URL
 from bot.helper.ext_utils.bot_utils import get_readable_message, setInterval, sync_to_async, download_image_url, fetch_user_tds, fetch_user_dumps, new_thread
+from bot.helper.ext_utils.db_handler import DbManger
 from bot.helper.telegram_helper.button_build import ButtonMaker
 from bot.helper.ext_utils.exceptions import TgLinkException
 
@@ -195,11 +196,96 @@ async def sendRss(text):
         return str(e)
 
 
+_auto_delete_tasks = set()
+
+
 async def deleteMessage(message):
     try:
         await message.delete()
     except Exception as e:
         LOGGER.error(str(e))
+
+
+async def _delete_chunk(client, chat_id, chunk):
+    while True:
+        try:
+            await client.delete_messages(chat_id=chat_id, message_ids=chunk)
+            return True
+        except FloodWait as f:
+            LOGGER.warning(str(f))
+            await sleep(f.value * 1.2)
+
+
+async def deleteMessagesByIds(chat_id, msg_ids):
+    unique_ids = list(dict.fromkeys(msg_ids))
+    for idx in range(0, len(unique_ids), 100):
+        chunk = unique_ids[idx:idx + 100]
+        try:
+            await _delete_chunk(bot, chat_id, chunk)
+        except Exception as e:
+            if user:
+                try:
+                    await _delete_chunk(user, chat_id, chunk)
+                    continue
+                except Exception as user_err:
+                    LOGGER.error(f"Auto-delete failed for chat {chat_id}: {user_err}")
+            else:
+                LOGGER.error(f"Auto-delete failed for chat {chat_id}: {e}")
+
+
+async def _run_leech_auto_delete(uploaded_msgs, delay, task_id=None):
+    try:
+        if delay > 0:
+            await sleep(delay)
+        grouped = {}
+        for chat_id, msg_id in uploaded_msgs:
+            grouped.setdefault(chat_id, []).append(msg_id)
+        for chat_id, msg_ids in grouped.items():
+            await deleteMessagesByIds(chat_id, msg_ids)
+        if DATABASE_URL and task_id:
+            await DbManger().rm_auto_delete(task_id)
+        LOGGER.info(f"Auto-deleted {len(uploaded_msgs)} leech file message(s){f' for task {task_id}' if task_id else ''}")
+    except Exception as e:
+        LOGGER.error(f"Error in leech auto-delete task {task_id}: {e}")
+
+
+async def schedule_leech_auto_delete(uploaded_msgs, task_id=None, delete_at=None):
+    msgs = [(int(cid), int(mid)) for cid, mid in uploaded_msgs if cid is not None and mid is not None]
+    if not msgs:
+        return
+    if delete_at is None:
+        duration = config_dict['LEECH_AUTO_DELETE_DURATION']
+        if duration <= 0:
+            return
+        delete_at = time() + duration
+        delay = duration
+        if DATABASE_URL and task_id:
+            try:
+                await DbManger().add_auto_delete(task_id, [[cid, mid] for cid, mid in msgs], delete_at)
+            except Exception as e:
+                LOGGER.error(f"Failed to persist auto-delete task {task_id}: {e}")
+    else:
+        delay = max(0, delete_at - time())
+    task = bot_loop.create_task(_run_leech_auto_delete(msgs, delay, task_id))
+    _auto_delete_tasks.add(task)
+    task.add_done_callback(_auto_delete_tasks.discard)
+
+
+async def resume_leech_auto_deletes():
+    if not DATABASE_URL:
+        return
+    try:
+        pending = await DbManger().get_auto_deletes()
+        for item in pending:
+            await schedule_leech_auto_delete(
+                item.get('messages', []),
+                task_id=item.get('_id'),
+                delete_at=item.get('delete_at', 0),
+            )
+        if pending:
+            LOGGER.info(f"Resumed {len(pending)} pending leech auto-delete task(s)")
+    except Exception as e:
+        LOGGER.error(f"Failed to resume leech auto-delete tasks: {e}")
 
 
 async def auto_delete_message(cmd_message=None, bot_message=None):
