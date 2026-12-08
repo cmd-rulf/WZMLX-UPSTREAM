@@ -306,11 +306,27 @@ if len(STATUS_UPDATE_INTERVAL) == 0:
 else:
     STATUS_UPDATE_INTERVAL = int(STATUS_UPDATE_INTERVAL)
 
+def parse_duration(value, default=0):
+    if value is None:
+        return default
+    raw = str(value).strip().lower()
+    if not raw:
+        return default
+    units = {'s': 1, 'm': 60, 'h': 3600, 'd': 86400}
+    try:
+        if raw[-1] in units:
+            return int(float(raw[:-1].strip()) * units[raw[-1]])
+        return int(raw)
+    except ValueError:
+        return default
+
 AUTO_DELETE_MESSAGE_DURATION = environ.get('AUTO_DELETE_MESSAGE_DURATION', '')
 if len(AUTO_DELETE_MESSAGE_DURATION) == 0:
     AUTO_DELETE_MESSAGE_DURATION = 30
 else:
     AUTO_DELETE_MESSAGE_DURATION = int(AUTO_DELETE_MESSAGE_DURATION)
+
+LEECH_AUTO_DELETE_DURATION = parse_duration(environ.get('LEECH_AUTO_DELETE_DURATION', ''), 7200)
 
 YT_DLP_OPTIONS = environ.get('YT_DLP_OPTIONS', '')
 if len(YT_DLP_OPTIONS) == 0:
@@ -593,6 +609,7 @@ config_dict = {'ANIME_TEMPLATE': ANIME_TEMPLATE,
                'AS_DOCUMENT': AS_DOCUMENT,
                'AUTHORIZED_CHATS': AUTHORIZED_CHATS,
                'AUTO_DELETE_MESSAGE_DURATION': AUTO_DELETE_MESSAGE_DURATION,
+               'LEECH_AUTO_DELETE_DURATION': LEECH_AUTO_DELETE_DURATION,
                'BASE_URL': BASE_URL,
                'BASE_URL_PORT': BASE_URL_PORT,
                'BLACKLIST_USERS': BLACKLIST_USERS,
