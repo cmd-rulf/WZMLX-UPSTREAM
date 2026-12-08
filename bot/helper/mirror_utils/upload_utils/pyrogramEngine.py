@@ -16,7 +16,7 @@ from aioshutil import copy
 from bot import config_dict, user_data, GLOBAL_EXTENSION_FILTER, bot, user, IS_PREMIUM_USER
 from bot.helper.themes import BotTheme
 from bot.helper.telegram_helper.button_build import ButtonMaker
-from bot.helper.telegram_helper.message_utils import sendCustomMsg, editReplyMarkup, sendMultiMessage, chat_info, deleteMessage, get_tg_link_content
+from bot.helper.telegram_helper.message_utils import sendCustomMsg, editReplyMarkup, sendMultiMessage, chat_info, deleteMessage, get_tg_link_content, schedule_leech_auto_delete
 from bot.helper.ext_utils.fs_utils import clean_unwanted, is_archive, get_base_name
 from bot.helper.ext_utils.bot_utils import get_readable_file_size, is_telegram_link, is_url, sync_to_async, download_image_url
 from bot.helper.ext_utils.leech_utils import get_audio_thumb, get_media_info, get_document_type, take_ss, get_ss, get_mediainfo_link, format_filename
@@ -56,6 +56,23 @@ class TgUploader:
         self.__user_id = listener.message.from_user.id
         self.__leechmsg = {}
         self.__leech_utils = self.__listener.leech_utils
+        self.__uploaded_msgs = {}
+
+    def __track_msg(self, msg):
+        if msg and getattr(msg, 'chat', None) and getattr(msg, 'id', None):
+            self.__uploaded_msgs[(msg.chat.id, msg.id)] = True
+
+    def __untrack_msg(self, msg):
+        if msg and getattr(msg, 'chat', None) and getattr(msg, 'id', None):
+            self.__uploaded_msgs.pop((msg.chat.id, msg.id), None)
+
+    async def __schedule_auto_delete(self):
+        if self.__uploaded_msgs and config_dict['LEECH_AUTO_DELETE_DURATION'] > 0:
+            await schedule_leech_auto_delete(
+                list(self.__uploaded_msgs.keys()),
+                task_id=f"{self.__listener.message.chat.id}_{self.__listener.uid}_{int(time())}"
+            )
+            self.__uploaded_msgs.clear()
         
     async def get_custom_thumb(self, thumb):
         if is_telegram_link(thumb):
@@ -111,6 +128,8 @@ class TgUploader:
                     message_id=self.__sent_msg.id,
                     reply_to_message_id=self.__listener.botpmmsg.id if self.__listener.botpmmsg else None
                 )
+                if copied:
+                    self.__track_msg(copied)
                 if copied and self.__has_buttons:
                     btn_markup = InlineKeyboardMarkup(BTN) if (BTN := self.__sent_msg.reply_markup.inline_keyboard[:-1]) else None
                     await editReplyMarkup(copied, btn_markup if config_dict['SAVE_MSG'] else self.__sent_msg.reply_markup)
@@ -128,6 +147,8 @@ class TgUploader:
                         message_id=self.__sent_msg.id,
                         reply_to_message_id=msg.id
                     )
+                    if leech_copy:
+                        self.__track_msg(leech_copy)
                     # Layer 161 Needed for Topics !
                     if config_dict['CLEAN_LOG_MSG'] and msg.text:
                         await deleteMessage(msg)
@@ -147,6 +168,8 @@ class TgUploader:
                                 from_chat_id=self.__sent_msg.chat.id,
                                 message_id=self.__sent_msg.id
                             )
+                            if dump_copy:
+                                self.__track_msg(dump_copy)
                             if dump_copy and self.__has_buttons:
                                 btn_markup = InlineKeyboardMarkup(BTN) if (BTN := self.__sent_msg.reply_markup.inline_keyboard[:-1]) else None
                                 await editReplyMarkup(dump_copy, btn_markup if config_dict['SAVE_MSG'] else self.__sent_msg.reply_markup)
@@ -261,15 +284,20 @@ class TgUploader:
         for msg in msgs:
             if msg.link in self.__msgs_dict:
                 del self.__msgs_dict[msg.link]
+            self.__untrack_msg(msg)
             await deleteMessage(msg)
         del self.__media_dict[key][subkey]
         if self.__listener.isSuperGroup or config_dict['LEECH_LOG_ID']:
             for m in msgs_list:
                 self.__msgs_dict[m.link] = m.caption
+        for m in msgs_list:
+            self.__track_msg(m)
         self.__sent_msg = msgs_list[-1]
         try:
             if self.__bot_pm and (self.__leechmsg and not self.__listener.excep_chat or self.__listener.isSuperGroup):
-                await bot.copy_media_group(chat_id=self.__user_id, from_chat_id=self.__sent_msg.chat.id, message_id=self.__sent_msg.id)
+                pm_msgs = await bot.copy_media_group(chat_id=self.__user_id, from_chat_id=self.__sent_msg.chat.id, message_id=self.__sent_msg.id)
+                for m in pm_msgs:
+                    self.__track_msg(m)
         except Exception as err:
             if not self.__is_cancelled:
                 LOGGER.error(f"Failed To Send in Bot PM:\n{str(err)}")
@@ -278,7 +306,9 @@ class TgUploader:
                 for channel_id in self.__upload_dest:
                     if dump_chat := (await chat_info(channel_id)):
                         try:
-                            await bot.copy_media_group(chat_id=dump_chat.id, from_chat_id=self.__sent_msg.chat.id, message_id=self.__sent_msg.id)
+                            dump_msgs = await bot.copy_media_group(chat_id=dump_chat.id, from_chat_id=self.__sent_msg.chat.id, message_id=self.__sent_msg.id)
+                            for m in dump_msgs:
+                                self.__track_msg(m)
                         except (ChannelInvalid, PeerIdInvalid) as e:
                             LOGGER.error(f"{e.NAME}: {e.MESSAGE} for {channel_id}")
                             continue
@@ -291,80 +321,83 @@ class TgUploader:
         res = await self.__msg_to_reply()
         if not res:
             return
-        isDeleted = False
-        for dirpath, _, files in sorted(await sync_to_async(walk, self.__path)):
-            if dirpath.endswith('/yt-dlp-thumb'):
-                continue
-            for file_ in natsorted(files):
-                self.__up_path = ospath.join(dirpath, file_)
-                if file_.lower().endswith(tuple(GLOBAL_EXTENSION_FILTER)):
-                    await aioremove(self.__up_path)
+        try:
+            isDeleted = False
+            for dirpath, _, files in sorted(await sync_to_async(walk, self.__path)):
+                if dirpath.endswith('/yt-dlp-thumb'):
                     continue
-                try:
-                    f_size = await aiopath.getsize(self.__up_path)
-                    if self.__listener.seed and file_ in o_files and f_size in m_size:
-                        continue
-                    self.__total_files += 1
-                    if f_size == 0:
-                        LOGGER.error(f"{self.__up_path} size is zero, telegram don't upload zero size files")
-                        self.__corrupted += 1
-                        continue
-                    if self.__is_cancelled:
-                        return
-                    self.__prm_media = True if f_size > 2097152000 else False
-                    cap_mono, file_ = await self.__prepare_file(file_, dirpath)
-                    if self.__last_msg_in_group:
-                        group_lists = [x for v in self.__media_dict.values()
-                                       for x in v.keys()]
-                        if (match := re_match(r'.+(?=\.0*\d+$)|.+(?=\.part\d+\..+)', self.__up_path)) and match.group(0) not in group_lists:
-                            for key, value in list(self.__media_dict.items()):
-                                for subkey, msgs in list(value.items()):
-                                    if len(msgs) > 1:
-                                        await self.__send_media_group(subkey, key, msgs)
-                    self.__last_msg_in_group = False
-                    self.__last_uploaded = 0
-                    await self.__switching_client()
-                    await self.__upload_file(cap_mono, file_)
-                    if self.__leechmsg and not isDeleted and config_dict['CLEAN_LOG_MSG']:
-                        await deleteMessage(list(self.__leechmsg.values())[0])
-                        isDeleted = True
-                    if self.__is_cancelled:
-                        return
-                    if not self.__is_corrupted and (self.__listener.isSuperGroup or config_dict['LEECH_LOG_ID']):
-                        self.__msgs_dict[self.__sent_msg.link] = file_
-                    await sleep(1)
-                except Exception as err:
-                    if isinstance(err, RetryError):
-                        LOGGER.info(f"Total Attempts: {err.last_attempt.attempt_number}")
-                    else:
-                        LOGGER.error(f"{format_exc()}. Path: {self.__up_path}")
-                    if self.__is_cancelled:
-                        return
-                    continue
-                finally:
-                    if not self.__is_cancelled and await aiopath.exists(self.__up_path) and \
-                        (not self.__listener.seed or self.__listener.newDir or
-                         dirpath.endswith("/splited_files_mltb") or '/copied_mltb/' in self.__up_path):
+                for file_ in natsorted(files):
+                    self.__up_path = ospath.join(dirpath, file_)
+                    if file_.lower().endswith(tuple(GLOBAL_EXTENSION_FILTER)):
                         await aioremove(self.__up_path)
-        for key, value in list(self.__media_dict.items()):
-            for subkey, msgs in list(value.items()):
-                if len(msgs) > 1:
-                    await self.__send_media_group(subkey, key, msgs)
-        if self.__is_cancelled:
-            return
-        if self.__listener.seed and not self.__listener.newDir:
-            await clean_unwanted(self.__path)
-        if self.__total_files == 0:
-            await self.__listener.onUploadError("No files to upload. In case you have filled EXTENSION_FILTER, then check if all files have those extensions or not.")
-            return
-        if self.__total_files <= self.__corrupted:
-            await self.__listener.onUploadError('Files Corrupted or unable to upload. Check logs!')
-            return
-        if self.__retry_error:
-            await self.__listener.onUploadError('Unknown Error Occurred. Check logs & Contact Bot Owner!')
-            return
-        LOGGER.info(f"Leech Completed: {self.name}")
-        await self.__listener.onUploadComplete(None, size, self.__msgs_dict, self.__total_files, self.__corrupted, self.name)
+                        continue
+                    try:
+                        f_size = await aiopath.getsize(self.__up_path)
+                        if self.__listener.seed and file_ in o_files and f_size in m_size:
+                            continue
+                        self.__total_files += 1
+                        if f_size == 0:
+                            LOGGER.error(f"{self.__up_path} size is zero, telegram don't upload zero size files")
+                            self.__corrupted += 1
+                            continue
+                        if self.__is_cancelled:
+                            return
+                        self.__prm_media = True if f_size > 2097152000 else False
+                        cap_mono, file_ = await self.__prepare_file(file_, dirpath)
+                        if self.__last_msg_in_group:
+                            group_lists = [x for v in self.__media_dict.values()
+                                           for x in v.keys()]
+                            if (match := re_match(r'.+(?=\.0*\d+$)|.+(?=\.part\d+\..+)', self.__up_path)) and match.group(0) not in group_lists:
+                                for key, value in list(self.__media_dict.items()):
+                                    for subkey, msgs in list(value.items()):
+                                        if len(msgs) > 1:
+                                            await self.__send_media_group(subkey, key, msgs)
+                        self.__last_msg_in_group = False
+                        self.__last_uploaded = 0
+                        await self.__switching_client()
+                        await self.__upload_file(cap_mono, file_)
+                        if self.__leechmsg and not isDeleted and config_dict['CLEAN_LOG_MSG']:
+                            await deleteMessage(list(self.__leechmsg.values())[0])
+                            isDeleted = True
+                        if self.__is_cancelled:
+                            return
+                        if not self.__is_corrupted and (self.__listener.isSuperGroup or config_dict['LEECH_LOG_ID']):
+                            self.__msgs_dict[self.__sent_msg.link] = file_
+                        await sleep(1)
+                    except Exception as err:
+                        if isinstance(err, RetryError):
+                            LOGGER.info(f"Total Attempts: {err.last_attempt.attempt_number}")
+                        else:
+                            LOGGER.error(f"{format_exc()}. Path: {self.__up_path}")
+                        if self.__is_cancelled:
+                            return
+                        continue
+                    finally:
+                        if not self.__is_cancelled and await aiopath.exists(self.__up_path) and \
+                            (not self.__listener.seed or self.__listener.newDir or
+                             dirpath.endswith("/splited_files_mltb") or '/copied_mltb/' in self.__up_path):
+                            await aioremove(self.__up_path)
+            for key, value in list(self.__media_dict.items()):
+                for subkey, msgs in list(value.items()):
+                    if len(msgs) > 1:
+                        await self.__send_media_group(subkey, key, msgs)
+            if self.__is_cancelled:
+                return
+            if self.__listener.seed and not self.__listener.newDir:
+                await clean_unwanted(self.__path)
+            if self.__total_files == 0:
+                await self.__listener.onUploadError("No files to upload. In case you have filled EXTENSION_FILTER, then check if all files have those extensions or not.")
+                return
+            if self.__total_files <= self.__corrupted:
+                await self.__listener.onUploadError('Files Corrupted or unable to upload. Check logs!')
+                return
+            if self.__retry_error:
+                await self.__listener.onUploadError('Unknown Error Occurred. Check logs & Contact Bot Owner!')
+                return
+            LOGGER.info(f"Leech Completed: {self.name}")
+            await self.__listener.onUploadComplete(None, size, self.__msgs_dict, self.__total_files, self.__corrupted, self.name)
+        finally:
+            await self.__schedule_auto_delete()
 
     @retry(wait=wait_exponential(multiplier=2, min=4, max=8), stop=stop_after_attempt(3),
            retry=retry_if_exception_type(Exception))
@@ -500,6 +533,7 @@ class TgUploader:
                     else:
                         self.__last_msg_in_group = True
             if self.__sent_msg:
+                self.__track_msg(self.__sent_msg)
                 await self.__copy_file()
 
             if self.__thumb is None and thumb is not None and await aiopath.exists(thumb):
