@@ -14,7 +14,7 @@ from time import time
 from io import BytesIO
 from aioshutil import rmtree as aiormtree
 
-from bot import config_dict, user_data, DATABASE_URL, MAX_SPLIT_SIZE, list_drives_dict, categories_dict, aria2, GLOBAL_EXTENSION_FILTER, status_reply_dict_lock, Interval, aria2_options, aria2c_global, IS_PREMIUM_USER, download_dict, qbit_options, get_client, LOGGER, bot, extra_buttons, shorteners_list
+from bot import config_dict, user_data, DATABASE_URL, MAX_SPLIT_SIZE, list_drives_dict, categories_dict, aria2, GLOBAL_EXTENSION_FILTER, status_reply_dict_lock, Interval, aria2_options, aria2c_global, IS_PREMIUM_USER, download_dict, qbit_options, get_client, LOGGER, bot, extra_buttons, shorteners_list, parse_duration
 from bot.helper.telegram_helper.message_utils import sendMessage, sendFile, editMessage, deleteMessage, update_all_messages
 from bot.helper.telegram_helper.filters import CustomFilters
 from bot.helper.telegram_helper.bot_commands import BotCommands
@@ -32,6 +32,7 @@ START = 0
 STATE = 'view'
 handler_dict = {}
 default_values = {'AUTO_DELETE_MESSAGE_DURATION': 30,
+                  'LEECH_AUTO_DELETE_DURATION': 7200,
                   'DEFAULT_UPLOAD': 'gd',
                   'DOWNLOAD_DIR': '/usr/src/app/downloads/',
                   'LEECH_SPLIT_SIZE': MAX_SPLIT_SIZE,
@@ -223,6 +224,9 @@ async def load_config():
         AUTO_DELETE_MESSAGE_DURATION = 30
     else:
         AUTO_DELETE_MESSAGE_DURATION = int(AUTO_DELETE_MESSAGE_DURATION)
+
+    LEECH_AUTO_DELETE_DURATION = parse_duration(
+        environ.get('LEECH_AUTO_DELETE_DURATION', ''), 7200)
 
     YT_DLP_OPTIONS = environ.get('YT_DLP_OPTIONS', '')
     if len(YT_DLP_OPTIONS) == 0:
@@ -589,6 +593,7 @@ async def load_config():
                         'AS_DOCUMENT': AS_DOCUMENT,
                         'AUTHORIZED_CHATS': AUTHORIZED_CHATS,
                         'AUTO_DELETE_MESSAGE_DURATION': AUTO_DELETE_MESSAGE_DURATION,
+                        'LEECH_AUTO_DELETE_DURATION': LEECH_AUTO_DELETE_DURATION,
                         'BASE_URL': BASE_URL,
                         'BASE_URL_PORT': BASE_URL_PORT,
                         'BLACKLIST_USERS': BLACKLIST_USERS,
@@ -844,6 +849,8 @@ async def edit_variable(_, message, pre_message, key):
         value = value.strip().lower()
         if value not in ['b', 'i', 'u', 's', 'spoiler', 'code']:
             value = 'code'
+    elif key in ['AUTO_DELETE_MESSAGE_DURATION', 'LEECH_AUTO_DELETE_DURATION']:
+        value = parse_duration(value, config_dict[key])
     elif key == 'BASE_URL_PORT':
         value = int(value)
         if config_dict['BASE_URL']:
