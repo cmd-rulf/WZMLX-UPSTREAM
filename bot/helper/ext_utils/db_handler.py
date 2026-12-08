@@ -199,6 +199,31 @@ class DbManger:
         self.__conn.close
         return notifier_dict  # return a dict ==> {cid: {tag: [{_id: source}, {_id, source}, ...]}}
 
+    async def add_auto_delete(self, task_id, messages, delete_at):
+        if self.__err:
+            return
+        await self.__db.auto_delete[bot_id].replace_one(
+            {'_id': task_id},
+            {'_id': task_id, 'messages': messages, 'delete_at': delete_at},
+            upsert=True
+        )
+        self.__conn.close()
+
+    async def rm_auto_delete(self, task_id):
+        if self.__err:
+            return
+        await self.__db.auto_delete[bot_id].delete_one({'_id': task_id})
+        self.__conn.close()
+
+    async def get_auto_deletes(self):
+        items = []
+        if self.__err:
+            return items
+        async for row in self.__db.auto_delete[bot_id].find({}):
+            items.append(row)
+        self.__conn.close()
+        return items
+
     async def trunc_table(self, name):
         if self.__err:
             return
